@@ -1858,7 +1858,15 @@ mod tests {
         let dn = b"cn=john,ou=acme,dc=example,dc=com";
 
         // A valid simple bind authenticates the connection.
-        let mut ok = vec![0x60, (3 + 2 + dn.len() + 2 + 11) as u8, 0x02, 0x01, 0x03, 0x04, dn.len() as u8];
+        let mut ok = vec![
+            0x60,
+            (3 + 2 + dn.len() + 2 + 11) as u8,
+            0x02,
+            0x01,
+            0x03,
+            0x04,
+            dn.len() as u8,
+        ];
         ok.extend_from_slice(dn);
         ok.push(0x80);
         ok.push(11);
@@ -1869,7 +1877,15 @@ mod tests {
 
         // A bind with a SASL auth tag (0xa3) fails to parse and must leave the
         // connection unauthenticated.
-        let mut bad = vec![0x60, (3 + 2 + dn.len() + 2) as u8, 0x02, 0x01, 0x03, 0x04, dn.len() as u8];
+        let mut bad = vec![
+            0x60,
+            (3 + 2 + dn.len() + 2) as u8,
+            0x02,
+            0x01,
+            0x03,
+            0x04,
+            dn.len() as u8,
+        ];
         bad.extend_from_slice(dn);
         bad.push(0xa3);
         bad.push(0x00);
