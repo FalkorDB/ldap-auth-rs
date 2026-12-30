@@ -596,6 +596,8 @@ pub fn parse_dn(dn: &str) -> Option<(String, String)> {
     let mut username = None;
     let mut organization = None;
     let mut first_dc = None;
+    let mut cn_count = 0usize;
+    let mut ou_count = 0usize;
 
     for part in parts {
         let part = part.trim();
@@ -605,12 +607,14 @@ pub fn parse_dn(dn: &str) -> Option<(String, String)> {
             // Extract the value from the original part to preserve case
             let value = &part[part.len() - stripped.len()..];
             username = Some(value.to_string());
-        } else if let Some(stripped) = part_lower.strip_prefix("ou=")
-            && organization.is_none()
-        {
-            // Extract the value from the original part to preserve case
-            let value = &part[part.len() - stripped.len()..];
-            organization = Some(value.to_string());
+            cn_count += 1;
+        } else if let Some(stripped) = part_lower.strip_prefix("ou=") {
+            ou_count += 1;
+            if organization.is_none() {
+                // Extract the value from the original part to preserve case
+                let value = &part[part.len() - stripped.len()..];
+                organization = Some(value.to_string());
+            }
         } else if let Some(stripped) = part_lower.strip_prefix("dc=")
             && first_dc.is_none()
         {
@@ -618,6 +622,14 @@ pub fn parse_dn(dn: &str) -> Option<(String, String)> {
             let value = &part[part.len() - stripped.len()..];
             first_dc = Some(value.to_string());
         }
+    }
+
+    // A bind DN must name exactly one account: at most one cn and at most one
+    // ou, so the username and organization are unambiguous. A value that
+    // carries its own extra `cn=`/`ou=` components (e.g. a username with commas)
+    // would otherwise make the parsed organization depend on component order.
+    if cn_count > 1 || ou_count > 1 {
+        return None;
     }
 
     match (username, organization.or(first_dc)) {
@@ -1520,6 +1532,24 @@ mod tests {
 
         // Empty
         assert!(parse_dn("").is_none());
+
+        // A second ou injected via the value (e.g. a username containing a
+        // comma) is rejected, so the organization cannot be chosen by the
+        // caller through component order.
+        assert!(parse_dn("cn=falkordb,ou=instance-b,ou=instance-a,dc=falkordb,dc=cloud").is_none());
+        assert!(parse_dn("CN=falkordb,OU=instance-b,ou=instance-a,DC=falkordb,DC=cloud").is_none());
+        // A second cn is rejected too.
+        assert!(parse_dn("cn=falkordb,cn=evil,ou=instance-a,dc=falkordb,dc=cloud").is_none());
+
+        // The single-ou and no-ou shapes the deployment actually uses still parse.
+        assert_eq!(
+            parse_dn("cn=falkordb,ou=instance-a,dc=falkordb,dc=cloud"),
+            Some(("instance-a".to_string(), "falkordb".to_string()))
+        );
+        assert_eq!(
+            parse_dn("cn=admin,ou=admin,dc=falkordb,dc=cloud"),
+            Some(("admin".to_string(), "admin".to_string()))
+        );
     }
 
     #[test]
