@@ -35,7 +35,7 @@
 | `API_PORT` | `8080` | API server port |
 | `LDAP_PORT` | `3389` | LDAP server port |
 | `LDAP_BASE_DN` | `dc=example,dc=com` | LDAP base DN |
-| `LDAP_SEARCH_BIND_ORG` | - | Organization authorized to perform LDAP searches (see LDAP Search Authorization) |
+| `LDAP_SEARCH_BIND_ORG` | - | Organization whose users may search *any* organization; every other user is limited to its own (see LDAP Search Authorization) |
 | `RUST_LOG` | `info` | Log level (trace, debug, info, warn, error) |
 | `ENABLE_TLS` | `false` | Enable TLS for both API and LDAP servers |
 | `TLS_CERT_PATH` | - | Path to TLS certificate file (required when `ENABLE_TLS=true`) |
@@ -405,7 +405,9 @@ TLS_KEY_PATH=/etc/ssl/private/prod.key
 
 ## LDAP Search Authorization
 
-By default, any authenticated LDAP user can perform search operations. To restrict search access to a specific organization (useful for service accounts), set the `LDAP_SEARCH_BIND_ORG` environment variable:
+Every authenticated LDAP user may search **its own organization only**. A search whose base DN or member filter names a different organization returns no entries (and does not query the backend). This keeps one organization's credentials from enumerating another organization's users or groups.
+
+To allow a single organization to search across *all* organizations — for a shared lookup or service account — set the `LDAP_SEARCH_BIND_ORG` environment variable:
 
 ```bash
 export LDAP_SEARCH_BIND_ORG="service_accounts"
@@ -413,8 +415,8 @@ export LDAP_SEARCH_BIND_ORG="service_accounts"
 
 ### How It Works
 
-1. **Without `LDAP_SEARCH_BIND_ORG`**: Any user who successfully binds (authenticates) can search for users and groups
-2. **With `LDAP_SEARCH_BIND_ORG`**: Only users from the specified organization can perform searches
+1. **Without `LDAP_SEARCH_BIND_ORG`**: Every authenticated user can search its own organization, and only its own.
+2. **With `LDAP_SEARCH_BIND_ORG`**: Users of the named organization may search any organization (a privileged lookup account); every other authenticated user is still limited to its own. An unauthenticated search is refused.
 
 ### Use Case Example
 
@@ -435,7 +437,7 @@ curl -X POST http://localhost:8080/api/v1/organizations/ldap_service/users \
   }'
 ```
 
-Now only `cn=search_user,ou=ldap_service,dc=example,dc=com` can perform LDAP searches. Other users can still bind but cannot search.
+Now `cn=search_user,ou=ldap_service,dc=example,dc=com` can search across all organizations. Other users can still bind and search their own organization, but not any other.
 
 ### Configuration in LDAP Clients
 

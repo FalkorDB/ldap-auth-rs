@@ -148,6 +148,8 @@ jobs:
           REDIS_HOST: 127.0.0.1
           REDIS_PORT: 6379
           RUST_LOG: info
+          # Mirror the deployment: the shared admin account is the privileged search org.
+          LDAP_SEARCH_BIND_ORG: admin
 
       - name: Run Rust integration tests (includes ldap3)
         run: cargo test --tests -- --test-threads=1

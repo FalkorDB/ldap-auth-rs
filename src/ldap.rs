@@ -955,29 +955,35 @@ async fn handle_search_request(
     // member filter targets a different organization, so one organization's
     // credentials cannot enumerate another organization's users or groups.
     if !is_privileged_search {
-        if let Some(base_org) = org_from_base_dn.as_deref() {
-            if base_org != org {
-                warn!(
-                    "Cross-organization search base '{}' by '{}' refused",
-                    base_org, org
-                );
-                return vec![create_search_done_response(
-                    message_id,
-                    LdapResultCode::Success as u8,
-                )];
-            }
+        if let Some(base_org) = org_from_base_dn.as_deref()
+            && base_org != org
+        {
+            warn!(
+                "Cross-organization search base '{}' by '{}' refused",
+                base_org, org
+            );
+            return vec![create_search_done_response(
+                message_id,
+                LdapResultCode::Success as u8,
+            )];
         }
-        if let Some((member_org, _)) = member_search.as_ref() {
-            if member_org != org {
-                warn!(
-                    "Cross-organization member filter '{}' by '{}' refused",
-                    member_org, org
-                );
-                return vec![create_search_done_response(
-                    message_id,
-                    LdapResultCode::Success as u8,
-                )];
-            }
+        // Only group searches act on the member filter's organization (via
+        // get_user_groups); a user search ignores it and is already scoped by
+        // the base-DN check above. Restricting this guard to group searches
+        // avoids refusing a legitimate own-org user search whose filter happens
+        // to contain `memberOf`.
+        if is_group_search
+            && let Some((member_org, _)) = member_search.as_ref()
+            && member_org != org
+        {
+            warn!(
+                "Cross-organization member filter '{}' by '{}' refused",
+                member_org, org
+            );
+            return vec![create_search_done_response(
+                message_id,
+                LdapResultCode::Success as u8,
+            )];
         }
     }
 
@@ -2104,6 +2110,32 @@ mod tests {
             handle_search_request(1, &payload, &db, base_dn, &auth_org, &search_bind_org).await;
 
         assert_eq!(messages[0][9], 0); // allowed: queried instance-b, empty result
+    }
+
+    #[tokio::test]
+    async fn test_handle_search_request_own_org_user_search_with_memberof() {
+        // A user search (not a group search) whose filter contains `memberOf`
+        // must not be mistaken for a cross-org member filter: it lists the
+        // caller's own users. `extract_member_info` matches `member` inside
+        // `memberOf` and reads org "groups", but the member guard applies to
+        // group searches only, so the user search proceeds for its own org.
+        let mut mock_db = MockDbService::new();
+        mock_db
+            .expect_list_users()
+            .with(mockall::predicate::eq("acme"))
+            .times(1)
+            .returning(|_| Ok(vec![]));
+        let db = Arc::new(mock_db) as Arc<dyn DbService>;
+        let base_dn = "dc=example,dc=com";
+        let auth_org = Some("acme".to_string());
+        let search_bind_org: Option<String> = None;
+
+        let payload =
+            b"(&(objectClass=person)(memberOf=cn=admins,ou=groups,ou=acme,dc=example,dc=com))";
+        let messages =
+            handle_search_request(1, payload, &db, base_dn, &auth_org, &search_bind_org).await;
+
+        assert_eq!(messages[0][9], 0); // success: own-org user search ran
     }
 
     #[test]
