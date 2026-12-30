@@ -121,6 +121,7 @@ jobs:
           REDIS_HOST: 127.0.0.1
           REDIS_PORT: 6379
           RUST_LOG: info
+          LDAP_SEARCH_BIND_ORG: admin
 
       - name: Run integration tests with coverage
         run: cargo llvm-cov --tests --lcov --output-path lcov-integration.info -- --test-threads=1
