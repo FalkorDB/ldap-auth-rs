@@ -405,7 +405,7 @@ TLS_KEY_PATH=/etc/ssl/private/prod.key
 
 ## LDAP Search Authorization
 
-Every authenticated LDAP user may search **its own organization only**. A search whose base DN or member filter names a different organization returns no entries (and does not query the backend). This keeps one organization's credentials from enumerating another organization's users or groups.
+Every authenticated LDAP user may search **its own organization only**. A search whose base DN names a different organization returns no entries (and does not query the backend). For a group search, a `member`/`memberOf` filter naming a different organization is refused the same way. (A user search ignores the member filter, so it is scoped only by its base DN.) This keeps one organization's credentials from enumerating another organization's users or groups.
 
 To allow a single organization to search across *all* organizations — for a shared lookup or service account — set the `LDAP_SEARCH_BIND_ORG` environment variable:
 
