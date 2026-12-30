@@ -788,9 +788,13 @@ async fn test_ldap_bind_success_tls() {
             .expect("Failed to add cert to root store");
     }
 
-    let config = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
 
     let connector = TlsConnector::from(Arc::new(config));
     let tcp_stream = TcpStream::connect(format!("127.0.0.1:{}", port))
@@ -872,9 +876,13 @@ async fn test_ldap_search_authenticated_tls() {
             .expect("Failed to add cert to root store");
     }
 
-    let config = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
 
     let connector = TlsConnector::from(Arc::new(config));
     let tcp_stream = TcpStream::connect(format!("127.0.0.1:{}", port))
@@ -976,9 +984,13 @@ async fn test_ldap_invalid_credentials_tls() {
             .expect("Failed to add cert to root store");
     }
 
-    let config = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
 
     let connector = TlsConnector::from(Arc::new(config));
     let tcp_stream = TcpStream::connect(format!("127.0.0.1:{}", port))
@@ -1032,9 +1044,13 @@ async fn tls_handshake_trusting(port: u16, cert_path: &str) -> std::io::Result<(
             .add(cert?)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
     }
-    let config = ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
 
     let tcp_stream = TcpStream::connect(format!("127.0.0.1:{}", port)).await?;
     let server_name = ServerName::try_from("localhost").expect("valid server name");
