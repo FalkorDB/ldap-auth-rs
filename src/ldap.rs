@@ -802,6 +802,10 @@ async fn handle_bind_request(
         Ok(creds) => creds,
         Err(e) => {
             warn!("Failed to parse bind payload: {}", e);
+            // A rejected bind must not leave an earlier identity on the
+            // connection; clear it as every other failure branch does.
+            *authenticated_user = None;
+            *authenticated_org = None;
             return create_bind_response(message_id, LdapResultCode::ProtocolError as u8);
         }
     };
@@ -1828,6 +1832,53 @@ mod tests {
         assert_eq!(auth_org, None);
         // Invalid credentials result code (49).
         assert_eq!(response[9], 49);
+    }
+
+    #[tokio::test]
+    async fn test_handle_bind_request_bad_payload_clears_identity() {
+        // After a successful bind, a bind whose payload fails to parse (here a
+        // SASL auth tag 0xa3 where simple auth 0x80 is expected) must clear the
+        // previously authenticated identity rather than leave it in place.
+        let mut mock_db = MockDbService::new();
+        mock_db
+            .expect_verify_user_password()
+            .with(
+                mockall::predicate::eq("acme"),
+                mockall::predicate::eq("john"),
+                mockall::predicate::eq("password123"),
+            )
+            .times(1)
+            .returning(|_, _, _| Ok(true));
+
+        let db = Arc::new(mock_db) as Arc<dyn DbService>;
+        let base_dn = "dc=example,dc=com";
+        let mut auth_user = None;
+        let mut auth_org = None;
+
+        let dn = b"cn=john,ou=acme,dc=example,dc=com";
+
+        // A valid simple bind authenticates the connection.
+        let mut ok = vec![0x60, (3 + 2 + dn.len() + 2 + 11) as u8, 0x02, 0x01, 0x03, 0x04, dn.len() as u8];
+        ok.extend_from_slice(dn);
+        ok.push(0x80);
+        ok.push(11);
+        ok.extend_from_slice(b"password123");
+        handle_bind_request(1, &ok, &db, base_dn, &mut auth_user, &mut auth_org).await;
+        assert_eq!(auth_user, Some("john".to_string()));
+        assert_eq!(auth_org, Some("acme".to_string()));
+
+        // A bind with a SASL auth tag (0xa3) fails to parse and must leave the
+        // connection unauthenticated.
+        let mut bad = vec![0x60, (3 + 2 + dn.len() + 2) as u8, 0x02, 0x01, 0x03, 0x04, dn.len() as u8];
+        bad.extend_from_slice(dn);
+        bad.push(0xa3);
+        bad.push(0x00);
+        let response =
+            handle_bind_request(2, &bad, &db, base_dn, &mut auth_user, &mut auth_org).await;
+        assert_eq!(auth_user, None);
+        assert_eq!(auth_org, None);
+        // Protocol error result code (2).
+        assert_eq!(response[9], 2);
     }
 
     #[tokio::test]
