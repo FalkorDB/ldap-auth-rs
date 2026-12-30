@@ -1160,17 +1160,12 @@ fn extract_org_from_base_dn(base_dn: &str) -> Option<String> {
     let mut ous: Vec<String> = Vec::new();
     for part in base_dn.split(',') {
         let part = part.trim();
-        if let Some(rest) = part.strip_prefix("ou=") {
-            ous.push(rest.trim().to_string());
-            continue;
-        }
-        if let Some(rest) = part.strip_prefix("OU=") {
-            ous.push(rest.trim().to_string());
-            continue;
-        }
-        if let Some(rest) = part.strip_prefix("Ou=") {
-            ous.push(rest.trim().to_string());
-            continue;
+        // Match the `ou=` attribute name case-insensitively (LDAP attribute
+        // names are case-insensitive) while preserving the value's case.
+        if let Some(prefix) = part.get(..3)
+            && prefix.eq_ignore_ascii_case("ou=")
+        {
+            ous.push(part[3..].trim().to_string());
         }
     }
 
@@ -2070,6 +2065,23 @@ mod tests {
 
         assert_eq!(messages.len(), 1); // refused: no entries, done only
         assert_eq!(messages[0][9], 0); // success with no results
+    }
+
+    #[tokio::test]
+    async fn test_handle_search_request_cross_org_mixed_case_base_dn_refused() {
+        // LDAP attribute names are case-insensitive: a mixed-case `oU=` base DN
+        // must not bypass the cross-org refusal. No list_users expectation.
+        let db = Arc::new(MockDbService::new()) as Arc<dyn DbService>;
+        let base_dn = "dc=falkordb,dc=cloud";
+        let auth_org = Some("instance-a".to_string());
+        let search_bind_org: Option<String> = None;
+
+        let payload = base_dn_payload("oU=instance-b,dc=falkordb,dc=cloud");
+        let messages =
+            handle_search_request(1, &payload, &db, base_dn, &auth_org, &search_bind_org).await;
+
+        assert_eq!(messages.len(), 1); // refused, no entries
+        assert_eq!(messages[0][9], 0);
     }
 
     #[tokio::test]
