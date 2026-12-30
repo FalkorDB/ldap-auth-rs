@@ -596,6 +596,8 @@ pub fn parse_dn(dn: &str) -> Option<(String, String)> {
     let mut username = None;
     let mut organization = None;
     let mut first_dc = None;
+    let mut cn_count = 0usize;
+    let mut ou_count = 0usize;
 
     for part in parts {
         let part = part.trim();
@@ -605,12 +607,14 @@ pub fn parse_dn(dn: &str) -> Option<(String, String)> {
             // Extract the value from the original part to preserve case
             let value = &part[part.len() - stripped.len()..];
             username = Some(value.to_string());
-        } else if let Some(stripped) = part_lower.strip_prefix("ou=")
-            && organization.is_none()
-        {
-            // Extract the value from the original part to preserve case
-            let value = &part[part.len() - stripped.len()..];
-            organization = Some(value.to_string());
+            cn_count += 1;
+        } else if let Some(stripped) = part_lower.strip_prefix("ou=") {
+            ou_count += 1;
+            if organization.is_none() {
+                // Extract the value from the original part to preserve case
+                let value = &part[part.len() - stripped.len()..];
+                organization = Some(value.to_string());
+            }
         } else if let Some(stripped) = part_lower.strip_prefix("dc=")
             && first_dc.is_none()
         {
@@ -618,6 +622,14 @@ pub fn parse_dn(dn: &str) -> Option<(String, String)> {
             let value = &part[part.len() - stripped.len()..];
             first_dc = Some(value.to_string());
         }
+    }
+
+    // A bind DN must name exactly one account: at most one cn and at most one
+    // ou, so the username and organization are unambiguous. A value that
+    // carries its own extra `cn=`/`ou=` components (e.g. a username with commas)
+    // would otherwise make the parsed organization depend on component order.
+    if cn_count > 1 || ou_count > 1 {
+        return None;
     }
 
     match (username, organization.or(first_dc)) {
@@ -790,6 +802,10 @@ async fn handle_bind_request(
         Ok(creds) => creds,
         Err(e) => {
             warn!("Failed to parse bind payload: {}", e);
+            // A rejected bind must not leave an earlier identity on the
+            // connection; clear it as every other failure branch does.
+            *authenticated_user = None;
+            *authenticated_org = None;
             return create_bind_response(message_id, LdapResultCode::ProtocolError as u8);
         }
     };
@@ -809,6 +825,10 @@ async fn handle_bind_request(
         Some(parsed) => parsed,
         None => {
             warn!("Invalid DN format: {}", dn);
+            // A rejected DN must not leave an earlier bind's identity on the
+            // connection; clear it like the failed-credential branches below.
+            *authenticated_user = None;
+            *authenticated_org = None;
             return create_bind_response(message_id, LdapResultCode::InvalidCredentials as u8);
         }
     };
@@ -1520,6 +1540,24 @@ mod tests {
 
         // Empty
         assert!(parse_dn("").is_none());
+
+        // A second ou injected via the value (e.g. a username containing a
+        // comma) is rejected, so the organization cannot be chosen by the
+        // caller through component order.
+        assert!(parse_dn("cn=falkordb,ou=instance-b,ou=instance-a,dc=falkordb,dc=cloud").is_none());
+        assert!(parse_dn("CN=falkordb,OU=instance-b,ou=instance-a,DC=falkordb,DC=cloud").is_none());
+        // A second cn is rejected too.
+        assert!(parse_dn("cn=falkordb,cn=evil,ou=instance-a,dc=falkordb,dc=cloud").is_none());
+
+        // The single-ou and no-ou shapes the deployment actually uses still parse.
+        assert_eq!(
+            parse_dn("cn=falkordb,ou=instance-a,dc=falkordb,dc=cloud"),
+            Some(("instance-a".to_string(), "falkordb".to_string()))
+        );
+        assert_eq!(
+            parse_dn("cn=admin,ou=admin,dc=falkordb,dc=cloud"),
+            Some(("admin".to_string(), "admin".to_string()))
+        );
     }
 
     #[test]
@@ -1739,6 +1777,124 @@ mod tests {
         // Check for invalid credentials result code (49)
         let result_code_pos = 9;
         assert_eq!(response[result_code_pos], 49);
+    }
+
+    #[tokio::test]
+    async fn test_handle_bind_request_rejected_dn_clears_identity() {
+        // A successful bind authenticates the connection; a later bind whose DN
+        // is rejected by parse_dn (here, a duplicate ou component) must clear
+        // the previously authenticated identity rather than leave it in place.
+        let mut mock_db = MockDbService::new();
+        mock_db
+            .expect_verify_user_password()
+            .with(
+                mockall::predicate::eq("acme"),
+                mockall::predicate::eq("john"),
+                mockall::predicate::eq("password123"),
+            )
+            .times(1)
+            .returning(|_, _, _| Ok(true));
+
+        let db = Arc::new(mock_db) as Arc<dyn DbService>;
+        let base_dn = "dc=example,dc=com";
+        let mut auth_user = None;
+        let mut auth_org = None;
+
+        // Build a minimal LDAP bind payload (component lengths assumed < 128).
+        let build_bind = |dn: &str, pw: &str| -> Vec<u8> {
+            let dn = dn.as_bytes();
+            let pw = pw.as_bytes();
+            let body_len = 3 + 2 + dn.len() + 2 + pw.len();
+            let mut p = Vec::with_capacity(2 + body_len);
+            p.extend_from_slice(&[0x60, body_len as u8]);
+            p.extend_from_slice(&[0x02, 0x01, 0x03]);
+            p.push(0x04);
+            p.push(dn.len() as u8);
+            p.extend_from_slice(dn);
+            p.push(0x80);
+            p.push(pw.len() as u8);
+            p.extend_from_slice(pw);
+            p
+        };
+
+        // A valid bind authenticates the connection.
+        let ok = build_bind("cn=john,ou=acme,dc=example,dc=com", "password123");
+        handle_bind_request(1, &ok, &db, base_dn, &mut auth_user, &mut auth_org).await;
+        assert_eq!(auth_user, Some("john".to_string()));
+        assert_eq!(auth_org, Some("acme".to_string()));
+
+        // A bind whose DN carries a duplicate ou is rejected by parse_dn and
+        // must leave the connection unauthenticated.
+        let bad = build_bind("cn=john,ou=evil,ou=acme,dc=example,dc=com", "password123");
+        let response =
+            handle_bind_request(2, &bad, &db, base_dn, &mut auth_user, &mut auth_org).await;
+        assert_eq!(auth_user, None);
+        assert_eq!(auth_org, None);
+        // Invalid credentials result code (49).
+        assert_eq!(response[9], 49);
+    }
+
+    #[tokio::test]
+    async fn test_handle_bind_request_bad_payload_clears_identity() {
+        // After a successful bind, a bind whose payload fails to parse (here a
+        // SASL auth tag 0xa3 where simple auth 0x80 is expected) must clear the
+        // previously authenticated identity rather than leave it in place.
+        let mut mock_db = MockDbService::new();
+        mock_db
+            .expect_verify_user_password()
+            .with(
+                mockall::predicate::eq("acme"),
+                mockall::predicate::eq("john"),
+                mockall::predicate::eq("password123"),
+            )
+            .times(1)
+            .returning(|_, _, _| Ok(true));
+
+        let db = Arc::new(mock_db) as Arc<dyn DbService>;
+        let base_dn = "dc=example,dc=com";
+        let mut auth_user = None;
+        let mut auth_org = None;
+
+        let dn = b"cn=john,ou=acme,dc=example,dc=com";
+
+        // A valid simple bind authenticates the connection.
+        let mut ok = vec![
+            0x60,
+            (3 + 2 + dn.len() + 2 + 11) as u8,
+            0x02,
+            0x01,
+            0x03,
+            0x04,
+            dn.len() as u8,
+        ];
+        ok.extend_from_slice(dn);
+        ok.push(0x80);
+        ok.push(11);
+        ok.extend_from_slice(b"password123");
+        handle_bind_request(1, &ok, &db, base_dn, &mut auth_user, &mut auth_org).await;
+        assert_eq!(auth_user, Some("john".to_string()));
+        assert_eq!(auth_org, Some("acme".to_string()));
+
+        // A bind with a SASL auth tag (0xa3) fails to parse and must leave the
+        // connection unauthenticated.
+        let mut bad = vec![
+            0x60,
+            (3 + 2 + dn.len() + 2) as u8,
+            0x02,
+            0x01,
+            0x03,
+            0x04,
+            dn.len() as u8,
+        ];
+        bad.extend_from_slice(dn);
+        bad.push(0xa3);
+        bad.push(0x00);
+        let response =
+            handle_bind_request(2, &bad, &db, base_dn, &mut auth_user, &mut auth_org).await;
+        assert_eq!(auth_user, None);
+        assert_eq!(auth_org, None);
+        // Protocol error result code (2).
+        assert_eq!(response[9], 2);
     }
 
     #[tokio::test]
