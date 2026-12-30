@@ -916,36 +916,23 @@ async fn handle_search_request(
     let member_search = extract_member_info(&payload_str, &payload_str_lower);
     debug!("Member search result: {:?}", member_search);
 
-    // Per LDAP standards: if a search_bind_org is configured, only authenticated users
-    // from that organization can search. If not configured, anonymous searches are allowed
-    // but will return limited or no results (security by design).
-
-    // If search_bind_org is configured, require authentication from that specific org
-    if let Some(required_org) = search_bind_org {
-        match authenticated_org {
-            Some(org) if org == required_org => {
-                // Authenticated with correct org - proceed with search
-            }
-            Some(org) => {
-                warn!(
-                    "Search attempted by organization '{}' but only '{}' is authorized",
-                    org, required_org
-                );
-                return vec![create_error_response(
-                    message_id,
-                    5,
-                    LdapResultCode::InsufficientAccessRights as u8,
-                )];
-            }
-            None => {
-                warn!("Search attempted without authentication (authentication required)");
-                return vec![create_error_response(
-                    message_id,
-                    5,
-                    LdapResultCode::InsufficientAccessRights as u8,
-                )];
-            }
-        }
+    // A configured `search_bind_org` names a privileged lookup account that may
+    // search any organization (used while migrating away from a shared lookup
+    // account). Every other authenticated user may search only its own
+    // organization; that restriction is enforced below, once the caller's org
+    // is known. When such an account is configured, an unauthenticated search is
+    // refused; otherwise it returns no results.
+    let is_privileged_search = match (search_bind_org, authenticated_org) {
+        (Some(required_org), Some(org)) => org == required_org,
+        _ => false,
+    };
+    if search_bind_org.is_some() && authenticated_org.is_none() {
+        warn!("Search attempted without authentication (authentication required)");
+        return vec![create_error_response(
+            message_id,
+            5,
+            LdapResultCode::InsufficientAccessRights as u8,
+        )];
     }
 
     // If we reach here, either:
@@ -962,6 +949,37 @@ async fn handle_search_request(
             return vec![done_response];
         }
     };
+
+    // Unless this is the privileged search account, a user may search only its
+    // own organization. Refuse (with no entries) a search whose base DN or
+    // member filter targets a different organization, so one organization's
+    // credentials cannot enumerate another organization's users or groups.
+    if !is_privileged_search {
+        if let Some(base_org) = org_from_base_dn.as_deref() {
+            if base_org != org {
+                warn!(
+                    "Cross-organization search base '{}' by '{}' refused",
+                    base_org, org
+                );
+                return vec![create_search_done_response(
+                    message_id,
+                    LdapResultCode::Success as u8,
+                )];
+            }
+        }
+        if let Some((member_org, _)) = member_search.as_ref() {
+            if member_org != org {
+                warn!(
+                    "Cross-organization member filter '{}' by '{}' refused",
+                    member_org, org
+                );
+                return vec![create_search_done_response(
+                    message_id,
+                    LdapResultCode::Success as u8,
+                )];
+            }
+        }
+    }
 
     // Prefer the organization inferred from the search base DN (if present),
     // otherwise fall back to the authenticated org.
@@ -1995,24 +2013,97 @@ mod tests {
         assert_eq!(messages[0][result_code_pos], 0); // Success with empty results
     }
 
+    // A SearchRequest payload carrying only the baseObject DN as an OCTET STRING
+    // (component length assumed < 128). Enough for parse_search_base_dn.
+    fn base_dn_payload(dn: &str) -> Vec<u8> {
+        let dn = dn.as_bytes();
+        let mut p = Vec::with_capacity(2 + dn.len());
+        p.push(0x04);
+        p.push(dn.len() as u8);
+        p.extend_from_slice(dn);
+        p
+    }
+
     #[tokio::test]
-    async fn test_handle_search_request_wrong_organization() {
-        let mock_db = MockDbService::new();
+    async fn test_handle_search_request_non_privileged_scoped_to_own_org() {
+        // A user whose org is not the configured privileged search org is no
+        // longer refused outright: it may search its own organization.
+        let mut mock_db = MockDbService::new();
+        mock_db
+            .expect_list_users()
+            .with(mockall::predicate::eq("acme"))
+            .times(1)
+            .returning(|_| Ok(vec![]));
         let db = Arc::new(mock_db) as Arc<dyn DbService>;
         let base_dn = "dc=example,dc=com";
-        let auth_org = Some("acme".to_string()); // User is from "acme"
-        let search_bind_org = Some("allowed_org".to_string()); // But only "allowed_org" can search
+        let auth_org = Some("acme".to_string());
+        let search_bind_org = Some("allowed_org".to_string());
 
-        let payload = vec![];
+        // Empty payload: no base DN / member filter, so the search targets the
+        // caller's own organization.
+        let messages =
+            handle_search_request(1, &[], &db, base_dn, &auth_org, &search_bind_org).await;
 
+        assert_eq!(messages.len(), 1); // done only (no users)
+        assert_eq!(messages[0][9], 0); // success
+    }
+
+    #[tokio::test]
+    async fn test_handle_search_request_cross_org_base_dn_refused() {
+        // instance-a's credential must not enumerate instance-b via the base DN.
+        // No list_users expectation: the DB must never be queried for instance-b
+        // (an unexpected call panics the mock).
+        let db = Arc::new(MockDbService::new()) as Arc<dyn DbService>;
+        let base_dn = "dc=falkordb,dc=cloud";
+        let auth_org = Some("instance-a".to_string());
+        let search_bind_org: Option<String> = None;
+
+        let payload = base_dn_payload("ou=instance-b,dc=falkordb,dc=cloud");
         let messages =
             handle_search_request(1, &payload, &db, base_dn, &auth_org, &search_bind_org).await;
 
-        assert!(!messages.is_empty());
-        // Should return error response for insufficient access rights
-        assert_eq!(messages.len(), 1, "Should have single error message");
-        let result_code_pos = 9;
-        assert_eq!(messages[0][result_code_pos], 50); // Insufficient access rights
+        assert_eq!(messages.len(), 1); // refused: no entries, done only
+        assert_eq!(messages[0][9], 0); // success with no results
+    }
+
+    #[tokio::test]
+    async fn test_handle_search_request_cross_org_member_filter_refused() {
+        // instance-a's credential must not list instance-b's group membership.
+        let db = Arc::new(MockDbService::new()) as Arc<dyn DbService>;
+        let base_dn = "dc=falkordb,dc=cloud";
+        let auth_org = Some("instance-a".to_string());
+        let search_bind_org: Option<String> = None;
+
+        let payload =
+            b"(&(objectclass=groupofnames)(member=cn=falkordb,ou=instance-b,dc=falkordb,dc=cloud))";
+        let messages =
+            handle_search_request(1, payload, &db, base_dn, &auth_org, &search_bind_org).await;
+
+        assert_eq!(messages.len(), 1); // refused, done only
+        assert_eq!(messages[0][9], 0);
+    }
+
+    #[tokio::test]
+    async fn test_handle_search_request_privileged_searches_any_org() {
+        // The configured privileged search account keeps cross-org access during
+        // migration (the shared lookup account binds as org "admin", and
+        // search_bind_org = "admin").
+        let mut mock_db = MockDbService::new();
+        mock_db
+            .expect_list_users()
+            .with(mockall::predicate::eq("instance-b"))
+            .times(1)
+            .returning(|_| Ok(vec![]));
+        let db = Arc::new(mock_db) as Arc<dyn DbService>;
+        let base_dn = "dc=falkordb,dc=cloud";
+        let auth_org = Some("admin".to_string());
+        let search_bind_org = Some("admin".to_string());
+
+        let payload = base_dn_payload("ou=instance-b,dc=falkordb,dc=cloud");
+        let messages =
+            handle_search_request(1, &payload, &db, base_dn, &auth_org, &search_bind_org).await;
+
+        assert_eq!(messages[0][9], 0); // allowed: queried instance-b, empty result
     }
 
     #[test]
