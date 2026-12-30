@@ -206,7 +206,10 @@ pub fn load_tls_config_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<S
     };
 
     // Build TLS config
-    let config = ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| AppError::Internal(format!("Failed to configure TLS versions: {}", e)))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| AppError::Internal(format!("Failed to build TLS config: {}", e)))?;
